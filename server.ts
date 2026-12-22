@@ -1,6 +1,5 @@
 import express from 'express';
 import type { Request, Response } from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
@@ -12,7 +11,8 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isProd = process.env.NODE_ENV === 'production';
-const PORT = 3000;
+const isVercel = Boolean(process.env.VERCEL);
+const PORT = Number(process.env.PORT) || 3000;
 const GOGO_BASE = 'https://gogoanime.or.at';
 
 const app = express();
@@ -840,7 +840,55 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
       return res.send(vttText);
     }
 
-    // Binary video segments (.ts / disguised .jpg MPEG-TS / .m4s / keys)
+    // Binary video segments (.ts / disguised .jpg MPEG-TS / .m4s / keys) — stream to reduce memory & latency
+    if (upstream.body) {
+      const reader = upstream.body.getReader();
+      let clientClosed = false;
+      const onClose = () => {
+        clientClosed = true;
+        reader.cancel().catch(() => {});
+      };
+      req.on('close', onClose);
+
+      try {
+        const first = await reader.read();
+        if (first.done || !first.value) {
+          res.setHeader('Content-Type', contentType || 'application/octet-stream');
+          return res.end();
+        }
+        const firstChunk = Buffer.from(first.value);
+        const outContentType =
+          firstChunk.length > 0 && firstChunk[0] === 0x47
+            ? 'video/mp2t'
+            : contentType || 'application/octet-stream';
+        res.setHeader('Content-Type', outContentType);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        if (!clientClosed) res.write(firstChunk);
+
+        while (!clientClosed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && !clientClosed) {
+            const canContinue = res.write(Buffer.from(value));
+            if (!canContinue) {
+              await new Promise<void>((resolve) => {
+                const doneDrain = () => {
+                  res.off('drain', doneDrain);
+                  res.off('close', doneDrain);
+                  resolve();
+                };
+                res.once('drain', doneDrain);
+                res.once('close', doneDrain);
+              });
+            }
+          }
+        }
+        return res.end();
+      } finally {
+        req.off('close', onClose);
+      }
+    }
+
     const buffer = Buffer.from(await upstream.arrayBuffer());
     const outContentType =
       buffer.length > 0 && buffer[0] === 0x47
@@ -851,6 +899,7 @@ app.get('/api/proxy/hls', async (req: Request, res: Response) => {
     return res.send(buffer);
   } catch (err: any) {
     clearTimeout(timeoutId);
+    if (res.headersSent) return res.end();
     return res.status(502).send('Media proxy error');
   }
 });
@@ -882,9 +931,9 @@ app.get('/api/anime/genres', (_req: Request, res: Response) => {
 
 // 8. Image Proxy to prevent hotlinking or referrer blocks
 app.get('/api/proxy-image', async (req: Request, res: Response) => {
-  const imageUrl = req.query.url as string;
-  if (!imageUrl) {
-    return res.status(400).send('URL required');
+  const imageUrl = ((req.query.url as string) || '').trim();
+  if (!imageUrl || !isSafeExternalUrl(imageUrl)) {
+    return res.status(400).send('Valid URL required');
   }
 
   try {
@@ -913,6 +962,7 @@ app.get('/api/proxy-image', async (req: Request, res: Response) => {
 // Mount Vite middleware in development or serve static in production
 async function startServer() {
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -930,4 +980,10 @@ async function startServer() {
   });
 }
 
-startServer();
+// Export Express app for Vercel serverless functions
+export default app;
+
+// Only bind a TCP port when running outside Vercel serverless runtime
+if (!isVercel) {
+  startServer();
+}
